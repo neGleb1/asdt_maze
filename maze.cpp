@@ -4,11 +4,15 @@
 *   Run processes based program: ./maze prosessit
 *   Run program with specified number of rats (3): ./maze 3
 */
+#include <chrono>
+using namespace std::chrono;
+
 #include <iostream>
 #include <vector>
 #include <string>
 #include <cstring>
 #include <set>
+#include <map>
 #include <sys/shm.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -16,6 +20,9 @@
 #include <semaphore.h>
 #include <pthread.h>
 #include <cstdlib>
+#include <ctime>
+#include <algorithm>
+#include <fstream>
 using namespace std;
 
 // labyrintti 100*100
@@ -34,6 +41,55 @@ int (*labyrintti)[LEVEYS] = nullptr;
 
 // mutex tulostusta varten
 pthread_mutex_t coutMutex = PTHREAD_MUTEX_INITIALIZER;
+
+struct Statistics {
+    int totalSteps;
+    int successfulRats;
+    int failedRats;
+    int minSteps;
+    int maxSteps;
+    double averageSteps;
+    
+    Statistics() : totalSteps(0), successfulRats(0), failedRats(0), 
+                  minSteps(STEP_LIMIT), maxSteps(0), averageSteps(0.0) {}
+};
+
+Statistics globalStats;
+pthread_mutex_t statsMutex = PTHREAD_MUTEX_INITIALIZER;
+
+// jaettua muistia tilastoille prosessitilassa
+Statistics* sharedStats = nullptr;
+int stats_shm_id;
+
+struct Rotta {
+    int id;
+    int steps;
+    bool success;
+    vector<pair<int, int>> path;
+    time_t startTime;
+    time_t endTime;
+    
+    Rotta(int ratId) : id(ratId), steps(0), success(false), startTime(time(nullptr)) {}
+};
+
+struct Config {
+    int ratCount;
+    bool useThreads;
+    bool showMaze;
+    bool showPath;
+    int stepDelay; // ms
+    
+    Config() : ratCount(2), useThreads(true), showMaze(false), showPath(false), stepDelay(0) {}
+};
+
+// deklaraatiot
+void parseArguments(int argc, char* argv[], Config& config);
+void initializeSharedMemory();
+void cleanupSharedMemory();
+void printMaze();
+void updateStatistics(const Rotta& rat);
+void printStatistics();
+void writeResultsToFile();
 
 // alusta jaettu muisti labyrintille
 void alustaJaettuMuisti() {
@@ -155,7 +211,6 @@ void alustaJaettuMuisti() {
             {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,4,1,1},
 };
     
-    
     // kopioidaan alkuperäinen labyrintti jaettuun muistiin
     for (int i = 0; i < KORKEUS; i++) {
         for (int j = 0; j < LEVEYS; j++) {
@@ -170,11 +225,101 @@ void siivoaJaettuMuisti() {
     shmctl(shm_id, IPC_RMID, NULL);
 }
 
+void parseArguments(int argc, char* argv[], Config& config) {
+    if (argc > 1) {
+        if (strcmp(argv[1], "prosessit") == 0) {
+            config.useThreads = false;
+            cout << "Käytetään prosesseja" << endl;
+            
+            if (argc > 2) {
+                config.ratCount = atoi(argv[2]);
+            }
+        } else if (strcmp(argv[1], "säikeet") == 0) {
+            config.useThreads = true;
+            cout << "Käytetään säikeitä" << endl;
+            
+            if (argc > 2) {
+                config.ratCount = atoi(argv[2]);
+            }
+        } else {
+            config.ratCount = atoi(argv[1]);
+            cout << "Käytetään säikeitä (oletus)" << endl;
+        }
+        
+        if (config.ratCount <= 0) {
+            cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
+            exit(1);
+        }
+    }
+    
+    RAT_COUNT = config.ratCount;
+    cout << "Rottien määrä: " << RAT_COUNT << endl;
+}
+
+void printMaze() {
+    cout << "Labyrintti koko: " << KORKEUS << "x" << LEVEYS << endl;
+    cout << "0=tyhjä, 1=seinä, 2=risteys, 3=aloitus, 4=maali" << endl;
+}
+
+void updateStatistics(const Rotta& rat) {
+    pthread_mutex_lock(&statsMutex);
+    
+    globalStats.totalSteps += rat.steps;
+    
+    if (rat.success) {
+        globalStats.successfulRats++;
+    } else {
+        globalStats.failedRats++;
+    }
+    
+    if (rat.steps < globalStats.minSteps) {
+        globalStats.minSteps = rat.steps;
+    }
+    
+    if (rat.steps > globalStats.maxSteps) {
+        globalStats.maxSteps = rat.steps;
+    }
+    
+    int totalRats = globalStats.successfulRats + globalStats.failedRats;
+    if (totalRats > 0) {
+        globalStats.averageSteps = static_cast<double>(globalStats.totalSteps) / totalRats;
+    }
+    
+    pthread_mutex_unlock(&statsMutex);
+}
+
+void printStatistics() {
+    cout << "\n=== TILASTOT ===" << endl;
+    cout << "Onnistuneet rotat: " << globalStats.successfulRats << endl;
+    cout << "Epäonnistuneet rotat: " << globalStats.failedRats << endl;
+    cout << "Yhteensä liikkeitä: " << globalStats.totalSteps << endl;
+    cout << "Vähiten liikkeitä: " << globalStats.minSteps << endl;
+    cout << "Eniten liikkeitä: " << globalStats.maxSteps << endl;
+    cout << "Keskiarvo liikkeitä: " << globalStats.averageSteps << endl;
+}
+
+void writeResultsToFile() {
+    ofstream file("tulokset.txt");
+    if (file.is_open()) {
+        file << "Labyrintin ratkaisun tulokset" << endl;
+        file << "=============================" << endl;
+        file << "Rottien määrä: " << RAT_COUNT << endl;
+        file << "Onnistuneet rotat: " << globalStats.successfulRats << endl;
+        file << "Epäonnistuneet rotat: " << globalStats.failedRats << endl;
+        file << "Yhteensä liikkeitä: " << globalStats.totalSteps << endl;
+        file << "Vähiten liikkeitä: " << globalStats.minSteps << endl;
+        file << "Eniten liikkeitä: " << globalStats.maxSteps << endl;
+        file << "Keskiarvo liikkeitä: " << globalStats.averageSteps << endl;
+        file.close();
+        cout << "Tulokset tallennettu tiedostoon 'tulokset.txt'" << endl;
+    } else {
+        cerr << "Virhe: Tulostiedostoa ei voitu luoda" << endl;
+    }
+}
+
 // koordinatit
 struct Sijainti {
-    // rivi (0 = ylin)
     int y;
-    // sarake (0 = vasen)
     int x;
     
     bool operator<(const Sijainti& other) const {
@@ -216,195 +361,203 @@ bool voiLiikkua(Sijainti s) {
     if (s.y < 0 || s.y >= KORKEUS || s.x < 0 || s.x >= LEVEYS) {
         return false;
     }
-    // 1 - seinä
     return labyrintti[s.y][s.x] != 1;
 }
 
-// Rotta liikkuu eteenpäin niin kauan kuin se voi, ja kun se törmää umpikujaan, se peruuttaa askelen ja yrittää toista reittiä.
-int ajaRotta(int ratId, bool useThreads) {
-    // luo set sijaintien seuraamiseksi
+/*
+Rotta yrittää liikkua satunnaisessa järjestyksessä kaikkiin naapuriruutuihin,
+pitää kirjaa käydyistä ruuduista ja palaa takaisin aiempiin ruutuun,
+jos se ajautuu umpikujaan.
+*/
+Rotta ajaRotta(int ratId, bool useThreads) {
+    Rotta rat(ratId);
+    // Käydyt sijainnit
     set<Sijainti> kaydyt;
-    // luo vektori polun tallentamiseksi (käytetään pinoa)
+    // Nykyinen polku
     vector<Sijainti> polku;
-    // rotan liikkeiden määrä
-    int liikkeet = 0;
     
-    // etsi labyrintin aloituspiste ja lopetuspiste
+    // etsi aloitus- ja maalipisteet
     Sijainti nykyinen = etsiAloitus();
     Sijainti maali = etsiLopetus();
     
+    // alusta polku aloituspisteellä
     polku.push_back(nykyinen);
     kaydyt.insert(nykyinen);
+    rat.path.push_back({nykyinen.y, nykyinen.x});
     
-    // lukitaan mutex thread-turvallista tulostusta varten
+    // tulosta aloitustiedot suojatusti
     pthread_mutex_lock(&coutMutex);
     cout << "Rotta " << ratId << " aloittaa (" << nykyinen.y << "," << nykyinen.x << ")" << endl;
     pthread_mutex_unlock(&coutMutex);
     
-    // pääsilmukka joka pyörii kunnes liikkumisraja saavutetaan
-    while (liikkeet < STEP_LIMIT) {
-        // tarkista onko maalissa
+    // pääsilmukka: liiku kunnes askelraja tai maali
+    while (rat.steps < STEP_LIMIT) {
+        // tarkista onko maali saavutettu
         if (nykyinen.y == maali.y && nykyinen.x == maali.x) {
+            rat.success = true;
+            rat.endTime = time(nullptr);
             pthread_mutex_lock(&coutMutex);
-            cout << "*** Rotta " << ratId << " pääsi ulos! Liikkeet: " << liikkeet << " ***" << endl;
+            cout << "*** Rotta " << ratId << " pääsi ulos! Liikkeet: " << rat.steps << " ***" << endl;
             pthread_mutex_unlock(&coutMutex);
-            return liikkeet;
+            return rat;
         }
         
-        // kokeile liikkua kaikkiin suuntiin
+        // määritä naapuriruudut (ylös, alas, vasen, oikea)
         vector<Sijainti> naapurit = {
-            // ylös
+            // Ylös
             {nykyinen.y-1, nykyinen.x},
-            // alas
+            // Alas
             {nykyinen.y+1, nykyinen.x},
-            // vasen
+            // Vasen
             {nykyinen.y, nykyinen.x-1},
-            // oikea
+            // Oikea
             {nykyinen.y, nykyinen.x+1}
         };
+
+        // sekoita naapurit satunnaisessa järjestyksessä
+        random_shuffle(naapurit.begin(), naapurit.end());
         
+        // onko liikuttu tässä iteraatiossa
         bool liikuttu = false;
         
-        // käydään läpi kaikki naapuriruudut
+        // yritä liikkua jokaiseen naapuriin
         for (Sijainti naapuri : naapurit) {
-            // tarkistetaan voiko liikkua ja onko kohde käymätön
+            // tarkista onko liikkuminen mahdollista ja ei ole käyty
             if (voiLiikkua(naapuri) && kaydyt.find(naapuri) == kaydyt.end()) {
-                // liiku uuteen ruutuun
+                // siirry naapuriin
                 nykyinen = naapuri;
-                // lisätään uusi sijainti polkuun
                 polku.push_back(nykyinen);
-                // merkitään uusi sijainti käydyksi
                 kaydyt.insert(nykyinen);
+                rat.path.push_back({nykyinen.y, nykyinen.x});
                 liikuttu = true;
-                // keskeytään silmukka koska liikuttiin
+                // lopeta etsintä kun liikuttu
                 break;
             }
         }
         
-        // tarkistetaan ettei liikuttu mihinkään suuntaan
+        // takaisinvetoalgoritmi jos ei pystytty liikkumaan
         if (!liikuttu) {
-            // täys umpikuja - peruuta yksi askel
             if (polku.size() > 1) {
+                // palaa taaksepäin polussa
                 polku.pop_back();
                 nykyinen = polku.back();
+                rat.path.push_back({nykyinen.y, nykyinen.x});
             } else {
-                // ei voi peruuttaa enempää
+                // on umpikujassa aloituspisteessä
                 break;
             }
         }
         
-        // kasvatetaan rotan liikkeiden määrää
-        liikkeet++;
+        // kasvata askelmäärää
+        rat.steps++;
         
-        // väliaikainen tulostus debuggaamiseksi
-        if (liikkeet % 200 == 0) {
-            pthread_mutex_lock(&coutMutex);
-            cout << "Rotta " << ratId << " liikkeellä " << liikkeet 
-                 << " sijainnissa (" << nykyinen.y << "," << nykyinen.x 
-                 << ") arvo: " << labyrintti[nykyinen.y][nykyinen.x] << endl;
-            pthread_mutex_unlock(&coutMutex);
-        }
-        
-        // tarkistetaan käytetäänkö säikeitä
+        // viive säikeiden synkronoinnin varten
         if (useThreads) {
-            // odotetaan 1 millisekunti säikeiden synkronoinnin varten
             usleep(1000);
         }
     }
     
+    // epäonnistunut suoritus: askelraja ylitetty
+    rat.endTime = time(nullptr);
     pthread_mutex_lock(&coutMutex);
-    cout << "Rotta " << ratId << " ei päässyt ulos. Liikkeet: " << liikkeet 
-         << ", viimeinen: (" << nykyinen.y << "," << nykyinen.x 
-         << ") arvo: " << labyrintti[nykyinen.y][nykyinen.x] << endl;
+    cout << "Rotta " << ratId << " ei päässyt ulos. Liikkeet: " << rat.steps 
+         << ", viimeinen: (" << nykyinen.y << "," << nykyinen.x << ")" << endl;
     pthread_mutex_unlock(&coutMutex);
     
-    // palautetaan rotan liikkeiden kokonaismäärä
-    return liikkeet;
+    return rat;
 }
 
 // säikefunktio
 void* aloitaRottaThread(void* arg) {
     int ratId = *((int*)arg);
-    int tulos = ajaRotta(ratId, true);
+    Rotta rat = ajaRotta(ratId, true);
     
-    // palauta tulos
-    int* palautus = new int;
-    *palautus = tulos;
-    return palautus;
+    updateStatistics(rat);
+    
+    pthread_mutex_lock(&coutMutex);
+    cout << "Rotta " << ratId << " valmis. Onnistui: " << (rat.success ? "Kyllä" : "Ei") 
+         << ", Liikkeet: " << rat.steps << endl;
+    pthread_mutex_unlock(&coutMutex);
+    
+    return nullptr;
+}
+
+void initializeSharedStats() {
+    stats_shm_id = shmget(IPC_PRIVATE, sizeof(Statistics), IPC_CREAT | 0666);
+    if (stats_shm_id == -1) {
+        perror("shmget for stats failed");
+        exit(1);
+    }
+    sharedStats = (Statistics*)shmat(stats_shm_id, NULL, 0);
+    if (sharedStats == (void*)-1) {
+        perror("shmat for stats failed");
+        exit(1);
+    }
+    *sharedStats = Statistics();
+}
+
+void cleanupSharedStats() {
+    if (sharedStats) {
+        shmdt(sharedStats);
+    }
+    shmctl(stats_shm_id, IPC_RMID, NULL);
 }
 
 // prosessifunktio
 void aloitaRottaProsessi(int ratId) {
-    ajaRotta(ratId, false);
+    Rotta rat = ajaRotta(ratId, false);
+    
+    sharedStats->totalSteps += rat.steps;
+    
+    if (rat.success) {
+        sharedStats->successfulRats++;
+    } else {
+        sharedStats->failedRats++;
+    }
+    
+    if (rat.steps < sharedStats->minSteps) {
+        sharedStats->minSteps = rat.steps;
+    }
+    
+    if (rat.steps > sharedStats->maxSteps) {
+        sharedStats->maxSteps = rat.steps;
+    }
+    
+    int totalRats = sharedStats->successfulRats + sharedStats->failedRats;
+    if (totalRats > 0) {
+        sharedStats->averageSteps = static_cast<double>(sharedStats->totalSteps) / totalRats;
+    }
+    
+    cout << "Rotta " << ratId << " valmis. Onnistui: " << (rat.success ? "Kyllä" : "Ei") 
+         << ", Liikkeet: " << rat.steps << endl;
+    
     exit(0);
 }
 
 int main(int argc, char* argv[]) {
+    Config config;
+    parseArguments(argc, argv, config);
+    
     // alusta jaettu muisti labyrintille
     alustaJaettuMuisti();
     
-    bool useThreads = true;
-    
-    // tarkista komentoriviparametrit
-    if (argc > 1) {
-        if (strcmp(argv[1], "prosessit") == 0) {
-            useThreads = false;
-            cout << "Käytetään prosesseja" << endl;
-            
-            // tarkista rottien määrä
-            if (argc > 2) {
-                RAT_COUNT = atoi(argv[2]);
-                if (RAT_COUNT <= 0) {
-                    cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
-                    return 1;
-                }
-            }
-        } else if (strcmp(argv[1], "säikeet") == 0) {
-            useThreads = true;
-            cout << "Käytetään säikeitä" << endl;
-            
-            // tarkista rottien määrä
-            if (argc > 2) {
-                RAT_COUNT = atoi(argv[2]);
-                if (RAT_COUNT <= 0) {
-                    cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
-                    return 1;
-                }
-            }
-        } else {
-            // jos ensimmäinen argumentti ei ole "prosessit" tai "säikeet", tarkista, onko se rottien määrä
-            RAT_COUNT = atoi(argv[1]);
-            if (RAT_COUNT <= 0) {
-                cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
-                return 1;
-            }
-            cout << "Käytetään säikeitä (oletus)" << endl;
-        }
-    }
-    
-    cout << "Rottien määrä: " << RAT_COUNT << endl;
-    
-    // tulosta labyrintti
-    cout << "Labyrintti (0=tyhjä, 1=seinä, 2=risteys, 3=aloitus, 4=maali):" << endl;
-    for (int i = 0; i < KORKEUS; i++) {
-        for (int j = 0; j < LEVEYS; j++) {
-            cout << labyrintti[i][j] << " ";
-        }
-        cout << endl;
-    }
+    // tulosta labyrintin tiedot
+    printMaze();
     
     // etsi ja tulosta labyrintin alku ja loppu
     Sijainti start = etsiAloitus();
     Sijainti exit = etsiLopetus();
     cout << "Aloitus: (" << start.y << "," << start.x << "), Lopetus: (" << exit.y << "," << exit.x << ")" << endl;
     
-    if (useThreads) {
+    auto startTime = high_resolution_clock::now();
+    
+    if (config.useThreads) {
         // säikeversio
         pthread_t threads[RAT_COUNT];
         int ratIds[RAT_COUNT];
-        int* tulokset[RAT_COUNT];
         
-        // luo rotat säikeet
+        cout << "\nKäynnistetään " << RAT_COUNT << " rottaa säikeinä..." << endl;
+        
         for (int i = 0; i < RAT_COUNT; i++) {
             ratIds[i] = i + 1;
             if (pthread_create(&threads[i], NULL, aloitaRottaThread, &ratIds[i]) != 0) {
@@ -413,33 +566,21 @@ int main(int argc, char* argv[]) {
             }
         }
         
-        // odota säikeiden valmistumista
-        int onnistuneet = 0;
-        int totalLiikkeet = 0;
         for (int i = 0; i < RAT_COUNT; i++) {
-            void* result;
-            pthread_join(threads[i], &result);
-            tulokset[i] = (int*)result;
-            totalLiikkeet += *tulokset[i];
-            if (*tulokset[i] < STEP_LIMIT) {
-                onnistuneet++;
-            }
-            delete tulokset[i];
+            pthread_join(threads[i], NULL);
         }
-        
-        cout << "Kaikki säikeet valmiita! Onnistuneita: " << onnistuneet 
-             << "/" << RAT_COUNT << ", yhteensä liikkeitä: " << totalLiikkeet << endl;
-        
     } else {
         // prosessiversio
+        initializeSharedStats();
+        
         pid_t pids[RAT_COUNT];
         
-        // luo prosessit
+        cout << "\nKäynnistetään " << RAT_COUNT << " rottaa prosesseina..." << endl;
+        
         for (int i = 0; i < RAT_COUNT; i++) {
             pids[i] = fork();
             
             if (pids[i] == 0) {
-                // lapsiprosessi
                 aloitaRottaProsessi(i + 1);
             } else if (pids[i] < 0) {
                 perror("fork failed");
@@ -447,13 +588,22 @@ int main(int argc, char* argv[]) {
             }
         }
         
-        // odota prosessien valmistumista
         for (int i = 0; i < RAT_COUNT; i++) {
             waitpid(pids[i], NULL, 0);
         }
         
-        cout << "Kaikki prosessit valmiita!" << endl;
+        globalStats = *sharedStats;
+        cleanupSharedStats();
     }
+    
+    auto endTime = high_resolution_clock::now();
+    
+    // Tulosta ja tallenna tulokset
+    printStatistics();
+    writeResultsToFile();
+    
+    auto duration = duration_cast<milliseconds>(endTime - startTime);
+    cout << "\nKoko suoritus kesti: " << duration.count() << " millisekuntia" << endl;
     
     // siivoa jaettu muisti
     siivoaJaettuMuisti();
