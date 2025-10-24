@@ -1,7 +1,8 @@
 /*  Compile: g++ -w -pthread -o maze maze.cpp
+*   Run thread based program with two rats: ./maze
 *   Run thread based program: ./maze säikeet
 *   Run processes based program: ./maze prosessit
-*   Tehty täysin vaatimusten mukaisesti.
+*   Run program with specified number of rats (3): ./maze 3
 */
 #include <iostream>
 #include <vector>
@@ -14,13 +15,14 @@
 #include <sys/wait.h>
 #include <semaphore.h>
 #include <pthread.h>
+#include <cstdlib>
 using namespace std;
 
 // labyrintti 100*100
 #define KORKEUS 100
 #define LEVEYS 100
 // rottien määrä
-#define RAT_COUNT 3
+int RAT_COUNT = 2;
 // rotan askelraja
 #define STEP_LIMIT 10000
 
@@ -343,16 +345,44 @@ int main(int argc, char* argv[]) {
     
     bool useThreads = true;
     
-    // tarkista komentoriviparametri
+    // tarkista komentoriviparametrit
     if (argc > 1) {
         if (strcmp(argv[1], "prosessit") == 0) {
             useThreads = false;
             cout << "Käytetään prosesseja" << endl;
+            
+            // tarkista rottien määrä
+            if (argc > 2) {
+                RAT_COUNT = atoi(argv[2]);
+                if (RAT_COUNT <= 0) {
+                    cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
+                    return 1;
+                }
+            }
         } else if (strcmp(argv[1], "säikeet") == 0) {
             useThreads = true;
             cout << "Käytetään säikeitä" << endl;
+            
+            // tarkista rottien määrä
+            if (argc > 2) {
+                RAT_COUNT = atoi(argv[2]);
+                if (RAT_COUNT <= 0) {
+                    cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
+                    return 1;
+                }
+            }
+        } else {
+            // jos ensimmäinen argumentti ei ole "prosessit" tai "säikeet", tarkista, onko se rottien määrä
+            RAT_COUNT = atoi(argv[1]);
+            if (RAT_COUNT <= 0) {
+                cerr << "Virhe: Rotta määrän tulee olla positiivinen kokonaisluku" << endl;
+                return 1;
+            }
+            cout << "Käytetään säikeitä (oletus)" << endl;
         }
     }
+    
+    cout << "Rottien määrä: " << RAT_COUNT << endl;
     
     // tulosta labyrintti
     cout << "Labyrintti (0=tyhjä, 1=seinä, 2=risteys, 3=aloitus, 4=maali):" << endl;
