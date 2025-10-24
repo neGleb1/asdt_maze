@@ -1,6 +1,6 @@
-/*  Compile: g++ -w -pthread -o test4 test4.cpp
-*   Run thread based program: ./test4 säikeet
-*   Run processes based program: ./test4 prosessit
+/*  Compile: g++ -w -pthread -o maze maze.cpp
+*   Run thread based program: ./maze säikeet
+*   Run processes based program: ./maze prosessit
 *   Tehty täysin vaatimusten mukaisesti.
 */
 #include <iostream>
